@@ -1,7 +1,7 @@
 id: printer-cups
-version: 1.0.0
+version: 1.1.0
 name: 打印机 (CUPS)
-description: 通过本机 CUPS 打印文件、查看打印机与打印队列
+description: 通过本机 CUPS 打印文件、查看打印机与打印队列；打印前自动跑 SOP（先查固件→再查队列是否停用）
 icon: "🖨️"
 kind: tool
 entry: main.py

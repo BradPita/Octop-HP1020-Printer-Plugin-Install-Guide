@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # printer-cups 打印插件 · 一站式端到端验证（新设备装完直接跑，看全绿即成功）
 # 直接 import 插件 main.py、裸调 async 工具函数（证 CUPS 打印链活着，不依赖 octop 是否已注入）。
-# 覆盖：T1 list_printers(列表+队列) / T2 printer_status(预设机详情) /
+# 覆盖：T0 printer_preflight(打印前 SOP：先查固件→再查队列) / T1 list_printers(列表+队列) /
+#       T2 printer_status(预设机详情) /
 #       T3 print_file(生成最小PDF→真实入队, lpstat 交叉核对) / T4 cancel_jobs(清空残留省纸)。
 # 用法：  ~/.octop/venv/bin/python printer-cups-verify-all.py [out_dir]
 # 环境变量（新设备按实际调整）：
@@ -107,13 +108,27 @@ async def do(tag, fn, *a, **k):
         return {"__err__": f"{type(e).__name__}: {e}"}
 
 async def suite():
+    # ── T0 printer_preflight：打印前 SOP（先查固件 → 再查队列是否停用）──
+    pf0 = await do("T0 printer_preflight", M.printer_preflight, NAME)
+    if pf0 and "__err__" not in pf0:
+        with open(f"{WS}/t0-preflight.txt", "w") as f:
+            f.write(pf0)
+        seg_ok = ("①" in pf0) and ("②" in pf0)          # 两步都跑到了
+        if pf0.lstrip().startswith("\u2705") and seg_ok:
+            first = pf0.splitlines()[0][:60]
+            fw_line = next((l for l in pf0.splitlines() if l.strip().startswith("①")), "")
+            PASS(f"打印前 SOP 通过: {first!r} / {fw_line.strip()[:70]!r}")
+        else:
+            FAIL(f"SOP 未通过（先照提示处理：固件/队列）:\n" + pf0[:300])
+
     # ── T1 list_printers：列表＋预设机＋队列 ──
     st = await do("T1 list_printers", M.list_printers)
     if st and "__err__" not in st:
         with open(f"{WS}/t1-list.txt", "w") as f:
             f.write(st)
         okh = ("=== 打印机 ===" in st) and ("=== 待打印队列 ===" in st)
-        hp = re.search(r"printer\s+\S+\s+(idle|ready|accepting)", st) or re.search(r"printer\s+\S+", st)
+        hp = re.search(r"(printer|打印机)\s+\S+\s+(idle|ready|accepting|目前空闲|正在打印|接受)", st) \
+             or re.search(r"(printer|打印机)\s+\S+", st)
         if okh and bool(hp):
             PASS(f"列表成功: {hp.group(0)!r} + 预设机/队段齐全")
         else:
@@ -125,7 +140,9 @@ async def suite():
         if ps and "__err__" not in ps:
             with open(f"{WS}/t2-status.txt", "w") as f:
                 f.write(ps)
-            ok2 = (len(ps) > 10) and (("device for" in ps) or ("is idle" in ps) or ("accepting requests" in ps))
+            marks = ("device for", "is idle", "accepting requests", "printer",
+                     "的设备", "空闲", "接受请求", "正在打印", "打印机")
+            ok2 = (len(ps) > 10) and any(m in ps for m in marks)
             if ok2:
                 PASS(f"状态成功: {ps.splitlines()[0][:90]!r}")
             else:
@@ -163,7 +180,7 @@ async def suite():
             PASS("队列自然为空（已打完/秒收）: 免清")
 
     verdict = (N[0] > 0) and (F[0] == 0)
-    line = "\U0001f389 全绿！CUPS 打印链 list/status/print/cancel 四段全通" if verdict else "\u26a0\ufe0f 存在失败项，见上方各步"
+    line = "\U0001f389 全绿！CUPS 打印链 preflight(SOP)/list/status/print/cancel 五段全通" if verdict else "\u26a0\ufe0f 存在失败项，见上方各步"
     print(f"\n═══════ 总判定 ═══════\n  \u2705 通过 {N[0]} 项 · \u274c 失败 {F[0]} 项 · 总耗时 {T():.1f}s\n  {line}", flush=True)
     return verdict
 

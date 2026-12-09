@@ -82,7 +82,7 @@ async def main():
     M._firmware_script = lambda: "/nonexistent/fw-script"
     ok2, n2, st2 = await M._preflight(NAME)
     M._firmware_script = real
-    if ok2 and st2["firmware"] == "skipped" and "跳过" in n2[0]:
+    if ok2 and st2["firmware"] == "skipped" and "跳过" in "\n".join(n2):
         P("A2 无固件机型 → firmware=skipped，不拦截")
     else:
         X(f"A2 {st2} / {n2[0][:120]}")
@@ -91,7 +91,7 @@ async def main():
     M._firmware_script = lambda: BAD_FW
     ok3, n3, st3 = await M._preflight(NAME)
     M._firmware_script = real
-    if (not ok3) and st3["firmware"] == "fail" and "sudoers" in n3[0]:
+    if (not ok3) and st3["firmware"] == "fail" and "sudoers" in "\n".join(n3):
         P("A3 固件失败 → ok=False，并给出免密 sudoers 提示（不再静默）")
     else:
         X(f"A3 {st3} / {n3[0][:200]}")
@@ -118,8 +118,8 @@ async def main():
     else:
         X(f"A5 返回={r5[:160]!r}")
 
-    # A6：force=True 仍可强行提交（随即 cancel，不浪费纸）
-    r6 = await M.print_file(PDF, printer=NAME, copies=1, force=True)
+    # A6：force=True 仍可强行提交（随即 cancel，不浪费纸；watch=off 不盯结局，免得测试等 30 分钟）
+    r6 = await M.print_file(PDF, printer=NAME, copies=1, force=True, watch="off")
     _, jobs = sh(["lpstat", "-o", NAME])
     got = [l.split()[0] for l in jobs.splitlines() if l.strip()]
     if r6.startswith("\u2705"):

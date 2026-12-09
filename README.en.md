@@ -4,7 +4,9 @@
 
 > **Who is this for?** For an **Agent running on a new Octop host**. The user will typically just say *"follow this guide and hook up the printer"* — work through it step by step.
 > **Fastest path:** start at step 1 and go in order; every step ships commands you can paste and run. When step 5 is reloaded, run the one-shot script in step 6 and look for "**✅ N checks passed · ❌ 0 failed / 🎉 all green**" — that's done.
-> **Verified on a Debian/Ubuntu-family x86_64 host** (reference environment: Linux Mint 22.3, first installed Oct 2026; re-verified 2026-11-12 on plugin v1.1.0: 10 end-to-end checks + 6 SOP regression checks, all green).
+> **Verified on a Debian/Ubuntu-family x86_64 host** (reference environment: Linux Mint 22.3, first installed Oct 2026; re-verified 2026-11-12 on plugin v1.1.0: 10 end-to-end checks + 6 SOP regression checks, all green; **re-verified 2026-12-09 on plugin v1.3.0: 10 end-to-end + 6 SOP + 9 behavioural checks `scripts/printer-cups-v13-test.py`, all green**).
+>
+> ⚠️ **v1.2/v1.3 changed a lot of behaviour** (5 → 8 tools; the watchdog no longer cancels/re-submits on its own; step ① carries a device-fingerprint state cache; new udev auto-load of firmware). **Read [`docs/v1.3.en.md`](docs/v1.3.en.md) (root causes + fixes) before following the steps below**; the body of this guide has been updated to v1.3, while §8's older case studies are kept as-is for comparison.
 
 ---
 
@@ -12,24 +14,31 @@
 - 0. Background: what CUPS is, and what you get after installing
 - 1. Pre-flight checks (run this first on a new host)
 - 2. Installing CUPS + a driver, and registering the printer (Debian/Ubuntu example)
-- 3. Installing the plugin (copy this repo's plugin/)
+- 3. Installing the plugin (copy this repo's plugin/) · 3.2 make the firmware load itself (system/)
 - 4. Writing the global default printer (~/.octop/env)
 - 5. Reloading into the runtime (octop plugin reload + agent reload)
-- 6. End-to-end verification (scripts/printer-cups-verify-all.py)
-- 7. Pre-print SOP + usage quick reference (how to call the 5 tools)
-- 8. Troubleshooting handbook (real pitfalls + common traps)
+- 6. End-to-end verification (verify-all + SOP regression + v1.3 behaviour tests)
+- 7. Pre-print SOP + usage quick reference (how to call the 8 tools)
+- 8. Troubleshooting handbook (real pitfalls + common traps + the four v1.3 root causes)
 - 9. Rollback / upgrade notes
 - Appendix A: file & path quick reference; Appendix B: minimal smoke test in one command
+- Plus: **docs/v1.3.en.md** — root causes, evidence and fixes for “duplicate printing / partial print / printer not found / re-checking from scratch every time”
 
 ### Files in This Repository
 
 | Path | Contents |
 |---|---|
 | `README.md` / `README.zh-CN.md` / `README.en.md` | Traditional Chinese / Simplified Chinese / English versions of this guide |
-| `plugin/plugin.yaml` | Plugin manifest (7 lines · v1.1.0) |
-| `plugin/main.py` | Plugin body (340 lines · 5 printing tools + the pre-print SOP) |
-| `scripts/printer-cups-verify-all.py` | One-stop end-to-end verification script (10 checks) |
+| `plugin/plugin.yaml` | Plugin manifest (7 lines · v1.3.0) |
+| `plugin/main.py` | Plugin body (1330 lines · 8 printing tools + pre-print SOP + job-outcome judgement) |
+| `system/hplj1020-firmware-v2.sh` | Firmware probe/load script v2: **separates busy (device held by a job) from absent (really off the bus)**, exit codes 0/2/3 |
+| `system/99-hplj1020-firmware.rules` | udev rule: load the firmware as soon as the device appears (no human after a power cut / replug / boot) |
+| `system/install-printer-system-fixes.sh` | One-shot installer for the two files above (needs root; `--with-cups-retry` also sets the queue error policy) |
+| `scripts/printer-cups-verify-all.py` | One-stop end-to-end verification script (10 checks; really prints one page) |
 | `scripts/printer-cups-sop-regression.py` | 6-check regression test for the pre-print SOP (injects faults, uses no paper) |
+| `scripts/printer-cups-v13-test.py` | 9 behavioural checks for v1.3 (busy never blocks or powers off, completed → done immediately, no silent cancel/re-submit, state cache …; offline, no paper) |
+| `scripts/printer-one-page.py` | Minimal real one-page walk-through (`PC_CYCLE=1` resets first, `PC_KEEP=1` keeps a dead job to watch the guard) |
+| `docs/v1.3.md` / `.zh-CN.md` / `.en.md` | v1.3 root causes and changes (with evidence timestamps) |
 
 > The three guides share an identical structure; the code under `plugin/` and `scripts/` is kept **verbatim as it runs on the reference host (Simplified-Chinese comments)** — no script conversion, so "the one that runs" and "the one you read" can never drift apart. Inside the guides, code is always referenced by file name / link.
 
@@ -39,13 +48,13 @@
 
 **CUPS** (Common Unix Printing System) is the **default printing subsystem on Debian/Ubuntu-family systems**: a `cupsd` daemon owns the **job queue (spool), PDF filtering and USB/network backends**, and exposes a set of BSD-style commands — `lp` (submit), `lpstat` (status), `cancel` (cancel a job), `lpadmin` (add/remove/modify printers). When an Agent "prints a file", it is really just dropping a job into the CUPS queue; CUPS does the rest.
 
-This plugin's job is to **wrap those commands into 5 async tools** mounted into octop (`list_printers` / `printer_status` / `printer_preflight` / `print_file` / `cancel_jobs`), plus three layers of local guardrails: a **pre-print SOP** (check firmware → check queue state → only then submit), an **allowed-directory whitelist** (`allowed_paths`) and a **file-type whitelist** (`ALLOWED_SUFFIXES`) — so arbitrary paths can't be printed blindly and no job is pushed into the queue while the device isn't ready.
+This plugin's job is to **wrap those commands into 8 async tools** mounted into octop (`list_printers` / `printer_status` / `printer_preflight` / `printer_power` / `print_file` / `printer_watch` / `printer_doctor` / `cancel_jobs`), plus three layers of local guardrails: a **pre-print SOP** (is the device on the bus → should the firmware even be probed → queue and dead jobs → only then submit), an **allowed-directory whitelist** (`allowed_paths`) and a **file-type whitelist** (`ALLOWED_SUFFIXES`) — so arbitrary paths can't be printed blindly and no job is pushed into the queue while the device isn't ready. After submission, **step ④ reports the real job outcome** from IPP `job-state` — no guessing.
 
 After installing you get:
 - A running CUPS daemon (`systemctl is-active cups` → `active`) and the system's own CLI: `lp/lpstat/cancel/cupsenable`.
-- An octop plugin `printer-cups`, mounted into the runtime, exposing **5 printing tools** (pre-print check / list / status / submit / cancel+clear queue).
+- An octop plugin `printer-cups`, mounted into the runtime, exposing **8 printing tools** (list / status / pre-print check / power control / submit / job-outcome watch / read-only diagnostics / cancel+clear queue).
 - A **global default printer name** (the `OCTOP_PRINTER_NAME` line in `~/.octop/env`): the fallback used when a user has not set a per-tool `default_printer`.
-- A **pre-print SOP** that runs before every submission: ① firmware (the reference host is an HP LaserJet 1020 — its chip has no flash and loses its built-in firmware on every power cut, so `DEFAULT_FIRMWARE_SCRIPT` points at `/usr/local/sbin/hplj1020-firmware`, invoked via `sudo -n` to re-flash it) ② queue state (after a power cut CUPS marks the queue *disabled*; if so it is re-enabled with `cupsenable`) ③ only if both pass is the job submitted. On models with no firmware to flash, set `firmware_script` to `""`: step ① is skipped, step ② still applies.
+- A **pre-print SOP (⓪①②③) plus job-outcome watch (④)** that runs before every submission: ⓪ `lsusb` decides whether the device is on the bus (only if it truly isn't does the smart plug cut and restore power) ① the firmware is probed only when that is actually warranted (the reference host is an HP LaserJet 1020 — its chip has no flash and loses its built-in firmware on every power cut, so `DEFAULT_FIRMWARE_SCRIPT` points at `/usr/local/sbin/hplj1020-firmware`, invoked via `sudo -n`; when the device is held by a job the step only reports `busy` and **never powers the outlet off**) ② a disabled queue is re-enabled with `cupsenable`, and a job already stuck in `stopped/aborted` blocks new submissions until it is cleared ③ only if these pass is the job submitted. Afterwards ④ reads `job-state` and reports what really happened (by default it does not cancel or re-submit). On models with no firmware to flash, set `firmware_script` to `""`: step ① is skipped, ⓪ and ② still apply.
 
 In one sentence: once installed, an Agent that wants to print simply calls those tools (targeting the machine named by the global `OCTOP_PRINTER_NAME`, and only printing files inside the whitelisted directories); when something goes wrong, call `list_printers` to check the queue first, then see section 8.
 
@@ -186,7 +195,7 @@ Both blocks matching = the CUPS side is ready for the plugin.
 An Octop plugin is just a directory under `~/.octop/plugins/<id>/` containing two files:
 
 - **`plugin.yaml`** (manifest, 7 lines): `id / version / name / description / icon / kind: tool / entry: main.py`.
-- **`main.py`** (the body, 340 lines): every tool is an **`async def`** (the docstring is what the model sees, parameters have defaults); at the bottom `def setup(ctx)` mounts each of the 5 printing tools via `ctx.tool("name", function, description=...)`. The plugin has **zero third-party dependencies** — it only shells out to the system's own `lp` / `lpstat` / `cancel` / `cupsenable` (and is also the "plugin template" referenced by the browser-lightpanda guide).
+- **`main.py`** (the body, 1330 lines): every tool is an **`async def`** (the docstring is what the model sees, parameters have defaults); at the bottom `def setup(ctx)` mounts each of the 8 printing tools via `ctx.tool("name", function, description=...)`. The plugin has **zero third-party dependencies** — it only shells out to the system's own `lp` / `lpstat` / `cancel` / `cupsenable` / `ipptool` (and is also the "plugin template" referenced by the browser-lightpanda guide).
 
 **To install** — copy the two files from this repo's `plugin/` into `~/.octop/plugins/printer-cups/`:
 
@@ -203,13 +212,30 @@ ls -l ~/.octop/plugins/printer-cups/
 
 > No clone? Just save `plugin/plugin.yaml` and `plugin/main.py` straight from the GitHub page into that directory (**verbatim, whole file** — don't drop lines).
 
-**`main.py` at a glance** (no need to memorise 340 lines — just know where to touch when modifying):
+**`main.py` at a glance** (no need to memorise 1330 lines — just know where to touch when modifying):
 
-- **Top-of-file constants**: `DEFAULT_FIRMWARE_SCRIPT` (path of the firmware-flash script; overridable by the per-tool config `firmware_script` or the env `OCTOP_PRINTER_FIRMWARE_SCRIPT`; **an empty resolved value = this machine needs no firmware, so SOP step ① is skipped automatically**), `DEFAULT_ALLOWED_PATHS` (allowed-directory whitelist: `~/Documents : ~/Downloads : /srv/octop/print : /tmp/octop-print`), `ALLOWED_SUFFIXES` (extension whitelist), `CUPSENABLE_CANDIDATES` (`cupsenable` usually lives in `/usr/sbin`, which a non-interactive process's PATH may not contain, so candidate paths are hard-coded), `DISABLED_MARKERS` (the localised keywords that mean "queue disabled", so it is detected without forcing a locale).
-- **Config layering**: `get_tool_config` (personal per-tool config > global env) decides which machine to target — resolution order = **individual `default_printer` > global env `OCTOP_PRINTER_NAME` > neither → returns "not specified, run list_printers first"**; `allowed_paths` and `firmware_script` can likewise be overridden per-user.
-- **★ Pre-print SOP (the core of v1.1)**: `_step_firmware()` = **firmware first** (the script itself probes `FWVER` and flashes only when missing; on failure it classifies the cause into "passwordless sudo not granted / firmware blob missing / device not visible on USB") → `_step_queue(name)` = **then the queue** (`lpstat -p` with `LC_ALL=C` detects a disabled queue, and a disabled queue is re-enabled with `cupsenable` **and re-checked**) → `_preflight()` runs both and reports together (all faults visible in one pass). `print_file` calls it first: **no pass, no submission**, and the queue is re-checked once more after submitting. `list_printers` / `printer_status` also append an actionable next step whenever they see a disabled queue.
+- **Top-of-file constants**: `DEFAULT_FIRMWARE_SCRIPT` (path of the firmware-flash script; overridable by the per-tool config `firmware_script` or the env `OCTOP_PRINTER_FIRMWARE_SCRIPT`; **an empty resolved value = this machine needs no firmware, so SOP step ① is skipped automatically**), `DEFAULT_ALLOWED_PATHS` (allowed-directory whitelist: `~/Documents : ~/Downloads : /srv/octop/print : /tmp/octop-print`), `ALLOWED_SUFFIXES` (extension whitelist), `CUPSENABLE_CANDIDATES` (`cupsenable` usually lives in `/usr/sbin`, which a non-interactive process's PATH may not contain, so candidate paths are hard-coded), `DISABLED_MARKERS` (the localised keywords that mean "queue disabled", so it is detected without forcing a locale), `DEFAULT_USB_ID` (the VID:PID used by `lsusb` to decide whether the device is on the bus), `DEFAULT_PLUG_DID/MAC/IP` (smart plug; **left empty in this repo = ⓪'s automatic power step is recorded as `skipped`** — fill it via the per-tool config if you want it), `STATE_FILE` (`~/.octop/printer-cups/state.json`, holding only the device fingerprint, the firmware-confirmation time and the last submission), `CUPS_ERROR_LOG_DEFAULT`.
+- **Config layering**: `get_tool_config` (personal per-tool config > global env) decides which machine to target — resolution order = **individual `default_printer` > global env `OCTOP_PRINTER_NAME` > neither → returns "not specified, run list_printers first"**; `allowed_paths`, `firmware_script`, `usb_id`, `plug_*` can likewise be overridden per-user. New in v1.3: `watch_mode` (report/auto/off), `stall_seconds` (how long without progress counts as a real stall, default 90), `total_limit_seconds` (`printer_watch` budget, default 1800), `fw_recheck_minutes` (how long a firmware "already loaded" verdict stays cached for the same device fingerprint, default 240).
+- **★ Pre-print SOP (v1.3)**: `_step_device()` = **⓪ is the device on USB** (`lsusb`; only a truly absent device triggers the smart-plug power cycle + re-enumeration wait) → `_step_firmware()` = **① firmware** (ask first whether to probe at all: a job in the queue → skip; device fingerprint unchanged since the last confirmation → skip; the script can't grab the device → return `busy` (**no blocking, no power cut**); only `lsusb` saying "not there" counts as absent. Exit codes 2/3 mean busy/absent — see `system/hplj1020-firmware-v2.sh`) → `_step_queue()` = **② a disabled queue is re-enabled with `cupsenable` and re-checked** → `_step_dead_job()` = **② a job already in `job-state=stopped/aborted` inside the queue blocks new submissions** (it prints nothing yet never disappears, so everything else queues behind it; reported, never cancelled without asking). All four run before anything is submitted; `print_file` submits only if they pass.
+- **★ Job outcome (the core of v1.3)**: `_job_state()` reads `job-state` / `job-state-reasons` / `job-media-sheets-completed` via `ipptool`, `_norm_state()` normalises things like `processing-stopped`; `watch_job()` therefore returns done / canceled / aborted / stopped / real-stall — **no longer guessing from "is it still in `lpstat -o`"** (measured: it stays visible both while printing and after finishing). On a real stall it **does not cancel and does not re-submit by default**; only `watch=auto` performs the full rescue. `_job_log_hint()` pulls that job's own lines out of the CUPS log, which is how "the file itself is broken" is separated from "the device stopped accepting data".
+- **★ State cache**: `_device_stamp()` builds a device fingerprint (bus + device + serial); any change = the device re-enumerated = the firmware is certainly gone. `_fw_believed_loaded()` reuses the previous verdict only for the **same fingerprint + same firmware script**; `stamp_history` keeps the last 50 changes for `printer_doctor` to replay.
+- **★ Plug and reset**: `_plug_*` (CozyLife, verified by DID) and `_plug_power_cycle()` (off → wait → on → wait for re-enumeration → mark the firmware as lost); `printer_power(action="cycle")` **refuses by default while a job is printing** — a power cut always loses the firmware and always interrupts the print.
+- **★ Long documents**: `chunk_pages` + `cooldown` — an LJ1020 stops accepting data after a few pages, so chunked submission with a pause between chunks is what actually delivers all sheets (default 0 = no chunking).
 - **★ Safety rails**: `_check_path()` enforces the double whitelist (directories + extensions) and rejects anything outside it.
-- **The 5 exported tools** (`list_printers` / `printer_status` / `printer_preflight` / `print_file` / `cancel_jobs`) plus the `setup(ctx)` registration section at the bottom.
+- **The 8 exported tools** (`list_printers` / `printer_status` / `printer_preflight` / `printer_power` / `print_file` / `printer_watch` / `printer_doctor` / `cancel_jobs`) plus the `setup(ctx)` registration section at the bottom.
+
+### 3.2 Strongly recommended: let the firmware load itself (system/)
+
+For models with no on-chip flash (LJ1020 class), **a power cut, a long sleep or a USB replug always loses the firmware**. The distro's own `/lib/udev/rules.d/85-hplj10xx.rules` is usually a no-op (the helper it references does not exist), so somebody has to flash it. This repo's `system/` closes that gap:
+
+```bash
+# installs: /usr/local/sbin/hplj1020-firmware (v2, separates busy/absent) + /etc/udev/rules.d/99-hplj1020-firmware.rules
+sudo bash <repo>/system/install-printer-system-fixes.sh
+# optional: also set the queue error policy
+sudo bash <repo>/system/install-printer-system-fixes.sh --with-cups-retry
+```
+
+Acceptance test: cut power at the plug for 10 s, restore it, wait 15 s, then run `/usr/local/sbin/hplj1020-firmware` — it should answer `firmware already loaded` (udev already did it). The plugin works without this, but after every power cut someone (the plugin or you) has to re-flash, which is exactly what produces "printer not found / checking from scratch every time".
 
 ---
 
@@ -233,20 +259,20 @@ Key points:
 
 ## 5. Reloading into the runtime (octop plugin reload + agent reload)
 
-A plugin sitting on disk is not enough — the *actually running server* must pick it up and inject the 5 tools into your Agent. Two reload steps (exactly the same flow as browser-lightpanda):
+A plugin sitting on disk is not enough — the *actually running server* must pick it up and inject the 8 tools into your Agent. Two reload steps (exactly the same flow as browser-lightpanda):
 
 ```bash
 # [1/2] Rescan plugins on disk → picks up the freshly created printer-cups
 octop plugin reload
 # Expected: Reloaded N plugin(s)   (N >= 1)
 
-# [2/2] Reload your Agent so the 5 tools get re-injected into its tool list
+# [2/2] Reload your Agent so the 8 tools get re-injected into its tool list
 octop agent reload <YOUR_AGENT_ID>
 # Expected: ok
 ```
 
 - `<YOUR_AGENT_ID>` — your own Agent id in this instance (`octop agent list` will show it).
-- `octop plugin reload` returns `Reloaded N plugin(s)` on success; `octop agent reload <ID>` returns `ok`. Both ok → the 5 tools are in your tool list.
+- `octop plugin reload` returns `Reloaded N plugin(s)` on success; `octop agent reload <ID>` returns `ok`. Both ok → the 8 tools are in your tool list.
 - One more time: `[not loaded]` in `plugin list` is **the CLI process's own view**, not the server state; trust the return values of the two steps above.
 
 ---
@@ -286,35 +312,37 @@ python3 <repo>/scripts/printer-cups-verify-all.py /tmp/verify-out
 [DONE] PASS · 10 checks · total 6.0s
 ```
 
-Seeing "🎉 all green!" = the CUPS print chain (SOP / list / status / print / cancel) works on your new host and it is **usable**.
+Seeing "🎉 all green!" = the CUPS print chain (SOP / list / status / print / cancel) works on your new host and it is **usable**. (Re-verified 2026-12-09 on v1.3.0: the same script is still **10/10**; its T3 assertion now also requires the job outcome to be reported.)
 
 > Why verify via "bare function calls" instead of waiting for octop injection? — It hits the real CUPS/lp chain directly, cleanly proving that *the print chain itself* works, decoupled from "did octop stuff the tools into the conversation" — the strongest first-hand troubleshooting evidence. The octop-side availability is guaranteed by the return values of the two reload steps in section 5.
 
-**To test just the SOP rules (faults injected by the script itself, no paper): run `scripts/printer-cups-sop-regression.py`**
+**To test the rules themselves (faults injected by the scripts, no paper): `scripts/printer-cups-sop-regression.py` + `scripts/printer-cups-v13-test.py`**
 
 ```bash
-python3 <repo>/scripts/printer-cups-sop-regression.py
-# Expected last line: ═══════ SOP regression: ✅ 6 · ❌ 0 ═══════ and exit 0
+python3 <repo>/scripts/printer-cups-sop-regression.py   # expected last line: SOP regression: ✅ 6 · ❌ 0 · exit 0
+python3 <repo>/scripts/printer-cups-v13-test.py         # expected last line: 9 checks passed, all green · exit 0
 ```
 
 Different job from the script above: that one asks "does the chain work", this one asks "**are the rules right**" — it disables the queue with `cupsdisable`, swaps the firmware script for one that always fails, and then checks that ① a disabled queue is picked up and re-enabled by `cupsenable` ② a failing firmware check means no job is submitted (no more fake "submitted" success) ③ `force=True` can still submit deliberately (cancelled immediately, no paper wasted). Run it first whenever you touch the SOP logic — it takes seconds.
 
 ---
 
-## 7. Pre-print SOP + usage quick reference (how to call the 5 tools)
+## 7. Pre-print SOP + usage quick reference (how to call the 8 tools)
 
-After installing and reloading, the 5 tools are in your tool list; just call them when you need to print (**the target defaults to your individual `default_printer`, falling back to the global `OCTOP_PRINTER_NAME`; only whitelisted directories × whitelisted types are allowed**).
+After installing and reloading, the 8 tools are in your tool list; just call them when you need to print (**the target defaults to your individual `default_printer`, falling back to the global `OCTOP_PRINTER_NAME`; only whitelisted directories × whitelisted types are allowed**).
 
-**Pre-print SOP (built into `print_file` since v1.1: runs automatically, fixed order, no pass = no print)**
+**Pre-print SOP (built into `print_file` since v1.1, extended to ⓪①②③ + ④ observation in v1.3: runs automatically, no pass = no print)**
 
 ```text
-(1) firmware first   probe FWVER -> flash only if missing (firmware script via sudo -n); failure = report the cause (passwordless sudo / missing blob / not on USB)
-(2) then the queue   lpstat -p tells whether it is disabled (CUPS disables it after a power cut) -> if so, cupsenable + re-check
-(3) only then submit lp  both must pass; any failure -> return the diagnosis, do NOT submit (no fake "submitted" success)
-    the queue is checked once more after submitting — that is what catches "queued but the light blinks, no paper"
+(0) is the device on USB   lsusb (by usb_id); only if truly absent -> smart-plug power cycle + wait for re-enumeration (skipped if no plug configured)
+(1) firmware — ask first   job in the queue -> skip; device fingerprint unchanged since last confirmation -> skip; script can't grab it -> exit 2 = busy (no block, no power cut); exit 3 = absent
+(2) queue                  lpstat -p detects a disabled queue -> cupsenable + re-check; a job already in stopped/aborted inside the queue -> block new submissions, say how to clear it
+(3) only then submit lp    all of the above must pass; any failure -> return the diagnosis, do NOT submit (no fake "submitted" success)
+(4) read the outcome       job-state via ipptool (NOT "is it still in lpstat -o"): completed / canceled / aborted / stopped / real stall.
+    by default nothing is cancelled and nothing is re-submitted; watch=auto opts into the full rescue
 ```
 
-To run just this part without printing, call `printer_preflight()`; if the device checks out and you still want to submit anyway, use `print_file(..., force=True)`. On models that need no firmware, set `firmware_script` to an empty string: step ① is skipped, step ② is still useful.
+To run just the check part without printing, call `printer_preflight()`; if the device checks out and you still want to submit anyway, use `print_file(..., force=True)`. On models that need no firmware, set `firmware_script` to an empty string: step ① is skipped, ⓪ and ② are still useful.
 
 Cheat sheet:
 
@@ -322,15 +350,18 @@ Cheat sheet:
 |---|---|---|
 | See the printers, the default, and pending jobs | `list_printers()` | No args; returns two sections — "=== Printers ===" and "=== Pending queue ==="; says so plainly if `lpstat` is missing |
 | Inspect one machine's state/device/accepting | `printer_status(printer="")` | Empty `printer` = use the default (individual → global chain); concatenates `lpstat -p <n> -l` + `-v <n>` + `-a <n>` |
-| Check the machine before printing / run this first when no paper comes out | `printer_preflight(printer="")` | Checks without printing: ① firmware (flash if missing) ② queue disabled (auto `cupsenable` if so); returns `✅ pre-print check passed` or `⚠️ not passed` plus each cause |
-| Send a file to print | `print_file(path, printer="", copies=1, page_range="", landscape=False, media="A4", force=False)` | **runs the SOP above before submitting**; `path` must be absolute (`~/` allowed) and inside `allowed_paths`; the extension must be in `ALLOWED_SUFFIXES`; `copies` clamped 1–20; `page_range` like `"1-3"` (maps to `lp -P`); `media` defaults to A4; builds `lp -d <n> -n N -o media=M [-o landscape] [-P 1-3] <file>`; `force=True` submits anyway, past the SOP guard (your risk) |
+| **Something is wrong with printing — start here (read-only)** | `printer_doctor(printer="")` | Device fingerprint + change history → firmware state cache → real outcome of the last job → dead jobs in the queue → outlet power → tail of the CUPS log. One pass instead of re-running the SOP from scratch |
+| Check before printing without printing | `printer_preflight(printer="")` | Runs ⓪①② (may cupsenable / flash, never cuts power); returns `✅ pre-print check passed` or `❌ not passed` plus each cause |
+| Read / control the printer's power (smart plug) | `printer_power(action="status｜off｜on｜cycle", printer="", force=False)` | `cycle` = off → on → wait for re-enumeration → mark firmware as lost; **refused by default while a job is printing** (a power cut always loses the firmware and interrupts the print), pass `force=True` once you have confirmed |
+| Send a file to print | `print_file(path, printer="", copies=1, page_range="", landscape=False, media="A4", force=False, watch="", chunk_pages=0, cooldown=20)` | **runs the SOP above before submitting**; `path` must be inside `allowed_paths` and the extension in `ALLOWED_SUFFIXES`; `copies` clamped 1–20; `page_range` like `"1-3"`; `watch` = report (default) / auto / off; **for long documents use `chunk_pages=1..2` + `cooldown=20`** (this class of printer stops accepting data after a few pages); then reports the outcome per `watch` |
+| Follow one job's real outcome (read-only) | `printer_watch(printer="", job_id="", stall_seconds=0, total=0)` | Empty `job_id` = the last submission; reads `job-state` / `job-state-reasons` / sheet counter, and on errors attaches that job's CUPS log lines |
 | Cancel jobs / clear a queue | `cancel_jobs(job_id="", printer="")` | With `job_id` → `cancel <id>` (one job); otherwise `printer` (empty = default) → `cancel -a <n>` (clear that queue); returns a one-line ✅/❌ |
 
-- **Parameter mnemonic**: only `path` is hard-required for `print_file`; everything else (`printer`/`copies`/`page_range`/`landscape`/`media`/`force`) has a default, supply as needed. `cancel_jobs` takes one of the two (`job_id` or `printer`).
+- **Parameter mnemonic**: only `path` is hard-required for `print_file`; everything else has a default, supply as needed. `cancel_jobs` takes one of the two (`job_id` or `printer`).
 - **Two whitelist layers** (the `print_file` guardrail, enforced by `_check_path`):
   - **Directories**: the resolved realpath must live inside one of `allowed_paths` (or be that directory itself).
   - **Types**: an extension outside `ALLOWED_SUFFIXES` is rejected outright.
-- **One-liner mnemonic**: no paper → `printer_preflight` first; which printers/queue → `list_printers`; one machine's state → `printer_status`; send to print → `print_file` (path inside the whitelist; the SOP runs on its own); cancel/clear → `cancel_jobs`.
+- **One-liner mnemonic**: no paper / stops halfway → `printer_doctor` first (read-only, shows which layer); act on it → `printer_preflight` or `printer_power cycle`; which printers/queue → `list_printers`; one machine's state → `printer_status`; send to print → `print_file` (add `chunk_pages` for long documents); follow up → `printer_watch`; cancel/clear → `cancel_jobs`.
 
 ---
 
@@ -365,6 +396,20 @@ This section records the two hard problems actually hit while setting up the ref
 - **Print permissions as non-root**: a normal user can `lp` fine (local socket); only if you hit `permission denied` consider `sudo lp …` (not needed day to day).
 - **ipp-usb vs the classic usb backend**: newer printers (roughly 2023 onwards) mostly speak IPP-over-USB and are driven by the `ipp-usb` package (also installed on the reference host); older machines like the LJ1020 go the classic `usb://` + PPD (foo2zjs) route. If a new host sees a new printer that is detected but won't print, first check whether it needs the `ipp-usb` route (instead of forcing the legacy usb backend).
 
+### 8.4 The four counter-intuitive failures (fixed in v1.2→v1.3; don't re-invent them if you write your own watchdog)
+
+Full evidence and timestamps live in [`docs/v1.3.en.md`](docs/v1.3.en.md); only the reading is summarised here:
+
+| Symptom | Root cause (one line) | How to confirm |
+|---|---|---|
+| Duplicate printing | "the job disappeared from `lpstat -o` = the device took it" is a false premise: the job is visible while printing *and* after finishing | print one page, then look at `lpstat -o`: still listed; the real verdict comes from `job-state` (`ipptool -tv ipp://localhost:631/jobs/<n>`) |
+| Partial print (stops after a few pages) | ① the plugin cut the power itself, interrupting the running job; ② this class of printer stops accepting data after a few pages (no USB disconnect, not autosuspend, not slow filters) | kernel log: if every `disconnect` matches your own power cut, the device is not dropping off; dense pages carry far more data; fix = chunked submission + pause |
+| "Printer not found" while `lsusb` sees it | the firmware script only has one path (grab the device, read FWVER) and says `not found` when it can't grab it — **busy ≠ absent** | run `lsusb -d <vid:pid>` and the firmware script side by side; compare output and exit code |
+| Re-checking from scratch every time | no state cache; and the distro's `85-hplj10xx.rules` is a no-op (its helper is missing), so the firmware never comes back on its own | `ls /usr/lib/udev/ \| grep hplj` (usually nothing); after installing `system/`, a power cut needs no human |
+
+- **One more**: a structurally broken PDF/PS makes the filter fail outright (`universal filter failed`, `Sent 0 bytes`) and the job "stops instantly", which looks exactly like a device fault — check the log section of `printer_doctor` before blaming the hardware.
+- **Don't try to save bandwidth by lowering the resolution**: foo2zjs accepts only 600/1200 (`-r300` → `Illegal resolution 300x300`).
+
 ---
 
 ## 9. Rollback / upgrade notes
@@ -372,6 +417,7 @@ This section records the two hard problems actually hit while setting up the ref
 - **Rollback (no longer want it)**: delete the whole `~/.octop/plugins/printer-cups/` directory → `octop plugin reload` + `octop agent reload <ID>` (make it disappear from the runtime); optionally drop the `OCTOP_PRINTER_NAME=…` line from `~/.octop/env`.
   - **Note: this only removes the *octop plugin*; CUPS itself stays** (`lp/lpstat/cancel` still there, the printer registration still there) — plugin and system print subsystem are two **decoupled** layers. To remove CUPS too, stop/remove the service and `lpadmin -x <n>` the printer.
 - **Upgrading / modifying the plugin**: overwrite `main.py` (the manifest normally stays; if the version or the tool list changed, overwrite `plugin.yaml` too) → the two reload steps → run `printer-cups-verify-all.py` again to confirm still all green. Code changes are **not hot-reloaded**.
+- **v1.1.0 → v1.3.0 (2026-12-09: judge by job outcome + a watchdog that no longer acts on its own)**: verdicts now come from IPP `job-state` (`ipptool`) instead of "is the job still in `lpstat -o`"; on a real stall the default is **no cancel, no re-submit** (`watch=report`) — opt in with `watch=auto`; step ① carries a **device-fingerprint state cache** (`~/.octop/printer-cups/state.json`) so the same device is not re-probed, and a device it cannot grab is reported as `busy` (no block, no power cut); added ⓪ `_step_device` (`lsusb`; only a truly absent device triggers the plug) and `_step_dead_job` (a `stopped/aborted` job in the queue blocks new submissions); 3 new tools `printer_power` / `printer_watch` / `printer_doctor`; `chunk_pages` + `cooldown` for long documents; new `system/` companion files (firmware script v2 + udev auto-load + one-shot installer). Upgrade = overwrite `plugin.yaml` + `main.py` → **restart the octop service** (`plugin reload` only rescans the disk; a running server keeps the old code) → run `printer-cups-v13-test.py` (**9 checks, no paper**) + `printer-cups-sop-regression.py` (**6**) + `printer-cups-verify-all.py` (**10**). Behaviour changes to note: `print_file`'s `watch` defaults to `report` (the v1.2 auto-re-submission now requires `watch=auto`); `printer_power(action="cycle")` is refused by default while a job is printing.
 - **v1.0.0 → v1.1.0 (pre-print SOP)**: a 5th tool `printer_preflight` was added; `print_file` gained a `force` parameter; the constant `FIRMWARE_SCRIPT` was renamed `DEFAULT_FIRMWARE_SCRIPT` (now overridable by the per-tool `firmware_script` / the env `OCTOP_PRINTER_FIRMWARE_SCRIPT`); a firmware failure went from "silently ignored" to "job blocked + cause reported"; `_step_queue()` re-enables disabled queues automatically (`cupsenable` comes from `cups-client`, normally already installed with CUPS). Upgrade = overwrite `plugin.yaml` + `main.py` → the two reload steps → run `printer-cups-verify-all.py` (**10 checks**) + `printer-cups-sop-regression.py` (**6 checks**). Old call sites keep working unchanged: `print_file(path, printer=…)` behaves the same, only with an extra layer of protection.
 - **CUPS / OS-level upgrade**: bumping the `cups` package (`apt upgrade`) **doesn't affect the plugin** (the `lp/lpstat/cancel` interface is stable); after a major upgrade (or switching usb backend/driver), re-run step 6's script as a safety net.
 - **Moving to another host**: the **CUPS side must be redone** (install + `lpadmin` re-register that printer); on the **plugin side** just copy `~/.octop/plugins/printer-cups/` over + make sure `OCTOP_PRINTER_NAME` in `~/.octop/env` points at the right name on the new host, then the two reload steps.
@@ -391,11 +437,12 @@ This section records the two hard problems actually hit while setting up the ref
 | Firmware flash script (reference host) | `/usr/local/sbin/hplj1020-firmware` | What `main.py`'s `DEFAULT_FIRMWARE_SCRIPT` points at (overridable by `firmware_script` / env); invoked pre-print via `sudo -n` (needs passwordless sudo) |
 | Plugin directory | `~/.octop/plugins/printer-cups/` | Octop plugin root |
 | Plugin manifest | `~/.octop/plugins/printer-cups/plugin.yaml` | 7 lines of metadata |
-| Plugin implementation | `~/.octop/plugins/printer-cups/main.py` | 340 lines, 5 printing tools (preflight/list/status/print/cancel) + the pre-print SOP |
+| Plugin implementation | `~/.octop/plugins/printer-cups/main.py` | 1330 lines, 8 printing tools + the pre-print SOP + job-outcome judgement |
 | Global default printer env | `~/.octop/env` | That `OCTOP_PRINTER_NAME=hp1020` line (the fallback) |
 | Built-in allowed print directories | `~/Documents : ~/Downloads : /srv/octop/print : /tmp/octop-print` | `DEFAULT_ALLOWED_PATHS` in `main.py`; the `allowed_paths` parameter overrides it |
 | This guide | This repo's `README.md` | The one you're reading |
-| Verification scripts | this repo's `scripts/printer-cups-verify-all.py`, `scripts/printer-cups-sop-regression.py` | The first is the step-6 one-shot all-green run (10 checks); the second is the pre-print SOP rule regression (6 checks, no paper) |
+| Verification scripts | this repo's `scripts/printer-cups-verify-all.py`, `scripts/printer-cups-sop-regression.py`, `scripts/printer-cups-v13-test.py` | The first is the step-6 one-shot all-green run (10 checks, one real page); the second tests the pre-print SOP rules (6 checks, no paper); the third tests v1.3 behaviour (9 checks, no paper) |
+| System-side hardening | this repo's `system/` | Firmware script v2 (busy vs absent), udev auto-load of the firmware, one-shot installer — this is what removes "printer not found / re-flash every time" |
 
 ## Appendix B: minimal smoke test (one command to confirm CUPS is alive)
 
@@ -405,7 +452,7 @@ Don't want to run the whole suite right away? Confirm CUPS itself (daemon + clie
 lpstat -p -d && echo "CUPS OK"
 ```
 
-Prints the printer list + the system default, followed by `CUPS OK` = the chain is intact. To then confirm the whole octop plugin (the 5 tools, a real queued print) end to end, run step 6's `printer-cups-verify-all.py`.
+Prints the printer list + the system default, followed by `CUPS OK` = the chain is intact. To then confirm the whole octop plugin (the 8 tools, a real queued print) end to end, run step 6's `printer-cups-verify-all.py`.
 
 ---
 

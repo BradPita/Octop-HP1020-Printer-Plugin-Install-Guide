@@ -1,7 +1,7 @@
 id: printer-cups
-version: 1.1.0
+version: 1.3.0
 name: 打印机 (CUPS)
-description: 通过本机 CUPS 打印文件、查看打印机与打印队列；打印前自动跑 SOP（先查固件→再查队列是否停用）
+description: 通过本机 CUPS 打印文件、查看打印机与打印队列；打印前自动跑 SOP（设备在不在→固件（带状态记忆，不重复抢设备）→队列是否停用），提交后看任务真实结局（job-state），默认不取消不重投；新增 printer_watch 盯任务结局、printer_doctor 一次性只读体检
 icon: "🖨️"
 kind: tool
 entry: main.py

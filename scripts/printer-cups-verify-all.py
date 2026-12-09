@@ -158,7 +158,7 @@ async def suite():
         if pf and "__err__" not in pf:
             with open(f"{WS}/t3-print.txt", "w") as f:
                 f.write(pf)
-            ok3 = pf.lstrip().startswith("\u2705") and ("已提交打印任务" in pf)
+            ok3 = pf.lstrip().startswith("\u2705") and ("已提交" in pf) and ("job-state=" in pf or "应该出" in pf)
             _, qout = sh(["lpstat", "-o"] + ([NAME] if NAME else []))
             if ok3:
                 qfirst = qout.splitlines()[0].strip() if qout.strip() else "(队列现空)"

@@ -1,0 +1,20 @@
+# HP LaserJet 1020（03f0:2b17）——装到 /etc/udev/rules.d/99-hplj1020-firmware.rules
+#
+# 1) 关掉这台设备的 USB 自动挂起。
+#    （2026-12-09 实测：autosuspend 本来就没生效，掉线也不是它造成的；留着无害。）
+# 2) 设备一出现就自动灌固件。
+#    这才是「找不到设备 / 每次都要重灌固件」的根治：LJ1020 没有内置 flash，
+#    断电、长睡、重插 USB 都会丢固件；丢了就必须有人灌。
+#    发行版自带的 /lib/udev/rules.d/85-hplj10xx.rules 引用的 helper（hplj1000/hplj1020 等）
+#    本机根本不存在（/usr/lib/udev/hplj1020 没有），所以那条规则一直是空转的。
+#    这里用我们自己的脚本补上，断电重连后固件会自己回来。
+#
+# 验证（装好后）：
+#   sudo udevadm control --reload
+#   sudo udevadm test-add $(udevadm info -q path -n /dev/bus/usb/001/xxx 2>/dev/null || echo /devices/pci0000:00/0000:00:14.0/usb1/1-6) 2>&1 | grep hplj1020
+#   最直接的验证：用插座把打印机断电 10 秒再上电，等 15 秒，然后
+#   lsusb -d 03f0:2b17 && /usr/local/sbin/hplj1020-firmware   ← 应回 "firmware already loaded"
+ACTION=="add", SUBSYSTEMS=="usb", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="2b17", \
+  ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEMS=="usb", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="2b17", \
+  RUN+="/usr/local/sbin/hplj1020-firmware --udev"
